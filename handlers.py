@@ -10,9 +10,9 @@ from downloader import handle_tiktok_download
 from telegram_api import (
     answer_callback_query,
     check_user_verification,
-    clear_reply_keyboard,
     copy_button,
     delete_message,
+    edit_message_text,
     format_size,
     format_uptime,
     handle_media_payload,
@@ -218,7 +218,6 @@ async def process_update(update: dict, host_url: str):
 
             is_member = await check_user_verification(user_id)
             if is_member:
-                await clear_reply_keyboard(chat_id)
                 await send_message(
                     chat_id,
                     config.STRINGS["welcome"](sender.get("first_name", "User")),
@@ -513,7 +512,14 @@ async def process_update(update: dict, host_url: str):
             elif msg.get("user_shared"):
                 shared_obj = {"user_id": msg["user_shared"].get("user_id")}
 
-            await clear_reply_keyboard(chat_id)
+            status_res = await send_message(
+                chat_id,
+                "<blockquote>🔎 <b>Fetching user details...</b></blockquote>",
+                parse_mode="HTML",
+                reply_markup=config.HIDE_KEYBOARD,
+                reply_to_message_id=msg_id,
+            )
+            status_msg_id = status_res["result"]["message_id"] if (status_res and status_res.get("ok")) else None
 
             if shared_obj and shared_obj.get("user_id"):
                 shared_user_id = shared_obj["user_id"]
@@ -578,21 +584,40 @@ async def process_update(update: dict, host_url: str):
                         }
                         p_res = await tg_api("sendPhoto", photo_payload)
                         if p_res and p_res.get("ok"):
+                            if status_msg_id:
+                                await delete_message(chat_id, status_msg_id)
                             return
 
-                await send_message(
-                    chat_id,
-                    info,
-                    parse_mode="HTML",
-                    reply_markup={"inline_keyboard": buttons},
-                    reply_to_message_id=msg_id,
-                )
+                if status_msg_id:
+                    await edit_message_text(
+                        chat_id,
+                        status_msg_id,
+                        info,
+                        parse_mode="HTML",
+                        reply_markup={"inline_keyboard": buttons},
+                    )
+                else:
+                    await send_message(
+                        chat_id,
+                        info,
+                        parse_mode="HTML",
+                        reply_markup={"inline_keyboard": buttons},
+                        reply_to_message_id=msg_id,
+                    )
                 return
 
         if msg.get("chat_shared"):
-            await clear_reply_keyboard(chat_id)
             cs = msg["chat_shared"]
             shared_chat_id = cs.get("chat_id")
+            status_res = await send_message(
+                chat_id,
+                "<blockquote>🔎 <b>Fetching chat details...</b></blockquote>",
+                parse_mode="HTML",
+                reply_markup=config.HIDE_KEYBOARD,
+                reply_to_message_id=msg_id,
+            )
+            status_msg_id = status_res["result"]["message_id"] if (status_res and status_res.get("ok")) else None
+
             if shared_chat_id:
                 await send_chat_action(chat_id, "typing")
                 res = await tg_api("getChat", {"chat_id": shared_chat_id})
@@ -637,15 +662,26 @@ async def process_update(update: dict, host_url: str):
                             },
                         )
                         if p_res and p_res.get("ok"):
+                            if status_msg_id:
+                                await delete_message(chat_id, status_msg_id)
                             return
 
-                await send_message(
-                    chat_id,
-                    info,
-                    parse_mode="HTML",
-                    reply_markup={"inline_keyboard": buttons},
-                    reply_to_message_id=msg_id,
-                )
+                if status_msg_id:
+                    await edit_message_text(
+                        chat_id,
+                        status_msg_id,
+                        info,
+                        parse_mode="HTML",
+                        reply_markup={"inline_keyboard": buttons},
+                    )
+                else:
+                    await send_message(
+                        chat_id,
+                        info,
+                        parse_mode="HTML",
+                        reply_markup={"inline_keyboard": buttons},
+                        reply_to_message_id=msg_id,
+                    )
                 return
 
         if f"{host_url}/sr/" in text or "/sr/sr-" in text:
