@@ -67,21 +67,38 @@ def redact_secret(text: str) -> str:
     return out
 
 
+BOT_COMMANDS = [
+    {"command": "start", "description": "🚀 Start the bot"},
+    {"command": "user", "description": "👤 Get user info"},
+    {"command": "chat", "description": "💬 Get group or channel info"},
+    {"command": "my", "description": "👤 View your own info"},
+    {"command": "info", "description": "🔎 Inspect replied message"},
+    {"command": "tiktok", "description": "📥 Download TikTok video"},
+    {"command": "id", "description": "🪪 Get ID - by username"},
+    {"command": "srmeta", "description": "▶️ Trigger media lookup"},
+    {"command": "stat", "description": "📊 Check latency & status"},
+    {"command": "ping", "description": "⚡ Check live API ping"},
+    {"command": "help", "description": "💡 Show this help menu"},
+    {"command": "sup", "description": "🛠️ Contact support & developer"},
+]
+
+
 STRINGS = {
     "welcome": lambda name: (
         f"<blockquote>👋 <b>Hello, {html.escape(name or 'User')}!</b></blockquote>\n"
-        f"<blockquote>Welcome to <b>{BOT_NAME}!</b> Explore user &amp; media intelligence, generate browser &amp; deep links, and download TikTok videos seamlessly. 🚀</blockquote>"
+        f"<blockquote>Welcome to <b>{BOT_NAME}!</b> Explore user, group &amp; media intelligence, generate secure links, and download TikTok videos &amp; slideshows seamlessly. 🚀</blockquote>"
     ),
     "help": (
         f"<blockquote>👑 <b>{BOT_NAME} - Command &amp; Feature Hub</b></blockquote>\n"
         f"<blockquote expandable>📋 <b>User Commands:</b>\n"
         f" · /start - Start the bot\n"
         f" · /user - Get user info via selector\n"
+        f" · /chat - Get group or channel info via selector\n"
         f" · /my - View your own profile details\n"
         f" · /info - Inspect replied message &amp; sender\n"
         f" · /sup - Contact support &amp; developer\n"
         f" · /srmeta - Trigger media lookup via shared link\n"
-        f" · /tiktok - Download TikTok video\n"
+        f" · /tiktok - Download TikTok video or slideshow\n"
         f" · /ping - Check real-time API latency\n"
         f" · /help - Show this help menu\n"
         f" · /id @username - Get ID &amp; info by username\n"
@@ -89,9 +106,10 @@ STRINGS = {
         f"<blockquote expandable>✨ <b>Special Features:</b>\n"
         f" · 📩 Forward Msg → Full origin, channel &amp; media ID\n"
         f" · 📷 Photo/Video → Browser Direct Link &amp; Share Deep Link\n"
-        f" · 🎥 TikTok Video → Direct HD chat download (Under 30MB)\n"
+        f" · 🎥 TikTok → HD video (Under 30MB), audio &amp; photo slideshow\n"
         f" · 🎭 Sticker/Emoji → Unique &amp; Custom Emoji IDs\n"
-        f" · 📄 Document/Audio/Voice → File ID, MIME &amp; metadata</blockquote>\n"
+        f" · 📄 Document/Audio/Voice → File ID, MIME &amp; metadata\n"
+        f" · 📋 Quick Copy → One-tap Copy ID &amp; Link buttons</blockquote>\n"
         f"<blockquote expandable>🔍 <b>Auto-Detect Engine:</b>\n"
         f" · Just type @username or t.me/link in chat\n"
         f" · Bot automatically detects &amp; fetches info\n"
@@ -134,6 +152,7 @@ USER_INFO_KEYBOARD = {
         [
             {
                 "text": "👤 Select User",
+                "style": "primary",
                 "request_users": {
                     "request_id": 101,
                     "user_is_bot": False,
@@ -148,4 +167,37 @@ USER_INFO_KEYBOARD = {
     "one_time_keyboard": True,
 }
 
+CHAT_INFO_KEYBOARD = {
+    "keyboard": [
+        [
+            {
+                "text": "👥 Select Group",
+                "style": "primary",
+                "request_chat": {
+                    "request_id": 201,
+                    "chat_is_channel": False,
+                    "request_title": True,
+                    "request_username": True,
+                    "request_photo": True,
+                },
+            },
+            {
+                "text": "📢 Select Channel",
+                "style": "success",
+                "request_chat": {
+                    "request_id": 202,
+                    "chat_is_channel": True,
+                    "request_title": True,
+                    "request_username": True,
+                    "request_photo": True,
+                },
+            },
+        ]
+    ],
+    "resize_keyboard": True,
+    "one_time_keyboard": True,
+}
+
 HIDE_KEYBOARD = {"remove_keyboard": True}
+
+CLOSE_BUTTON = {"text": "🗑️ Close", "callback_data": "close_msg", "style": "danger"}
