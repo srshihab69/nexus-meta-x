@@ -10,6 +10,8 @@ from downloader import handle_tiktok_download
 from telegram_api import (
     answer_callback_query,
     check_user_verification,
+    clear_reply_keyboard,
+    copy_button,
     delete_message,
     format_size,
     format_uptime,
@@ -24,17 +26,25 @@ from telegram_api import (
 logger = logging.getLogger("nexusmeta")
 
 username_cache = {}
+user_id_cache = {}
 
 
 def cache_user(user_obj: dict):
     if not user_obj:
         return
+    uid = user_obj.get("id") or user_obj.get("user_id")
+    if uid:
+        existing = user_id_cache.get(uid, {})
+        merged = {**existing, **{k: v for k, v in user_obj.items() if v is not None}}
+        if len(user_id_cache) >= 5000 and uid not in user_id_cache:
+            user_id_cache.pop(next(iter(user_id_cache)))
+        user_id_cache[uid] = merged
     uname = user_obj.get("username")
     if uname:
         key = f"@{uname.lower()}"
         if len(username_cache) >= 5000 and key not in username_cache:
             username_cache.pop(next(iter(username_cache)))
-        username_cache[key] = user_obj
+        username_cache[key] = user_id_cache.get(uid, user_obj) if uid else user_obj
 
 
 def extract_utf16_entity(text: str, offset: int, length: int) -> str:
@@ -113,6 +123,26 @@ def extract_forward_block(msg: dict) -> str:
     )
 
 
+async def resolve_premium_status(user_id: int, chat_id: int, chat_info: dict):
+    cached = user_id_cache.get(user_id, {})
+    if "is_premium" in cached:
+        return cached["is_premium"]
+
+    for target_chat in dict.fromkeys((config.VERIFY_CHANNEL, chat_id)):
+        mem_res = await tg_api("getChatMember", {"chat_id": target_chat, "user_id": user_id})
+        if mem_res and mem_res.get("ok"):
+            mem_user = mem_res.get("result", {}).get("user")
+            if mem_user:
+                cache_user(mem_user)
+                if "is_premium" in mem_user:
+                    return bool(mem_user["is_premium"])
+                return False
+
+    if chat_info and chat_info.get("emoji_status_custom_emoji_id"):
+        return True
+    return None
+
+
 async def process_update(update: dict, host_url: str):
     try:
         if "callback_query" in update:
@@ -127,6 +157,11 @@ async def process_update(update: dict, host_url: str):
             if user_id:
                 config.active_users.add(user_id)
 
+            if data == "close_msg" and chat_id:
+                await answer_callback_query(cq["id"], "", show_alert=False)
+                await delete_message(chat_id, cq_msg.get("message_id"))
+                return
+
             if data == "check_subscription" and chat_id and user_id:
                 is_member = await check_user_verification(user_id)
                 if is_member:
@@ -137,7 +172,7 @@ async def process_update(update: dict, host_url: str):
                         chat_id,
                         config.STRINGS["welcome"](user.get("first_name", "User")),
                         parse_mode="HTML",
-                        reply_markup=config.HIDE_KEYBOARD,
+                        reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
                         reply_to_message_id=orig_reply_id,
                     )
                 else:
@@ -176,18 +211,19 @@ async def process_update(update: dict, host_url: str):
                         chat_id,
                         "<blockquote>❌ <b>Link Expired or Not Found</b></blockquote>\n<blockquote>This media link has expired or is invalid.</blockquote>",
                         parse_mode="HTML",
-                        reply_markup=config.HIDE_KEYBOARD,
+                        reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
                         reply_to_message_id=msg_id,
                     )
                 return
 
             is_member = await check_user_verification(user_id)
             if is_member:
+                await clear_reply_keyboard(chat_id)
                 await send_message(
                     chat_id,
                     config.STRINGS["welcome"](sender.get("first_name", "User")),
                     parse_mode="HTML",
-                    reply_markup=config.HIDE_KEYBOARD,
+                    reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
                     reply_to_message_id=msg_id,
                 )
             else:
@@ -204,10 +240,23 @@ async def process_update(update: dict, host_url: str):
                 chat_id,
                 (
                     f"<blockquote>👤 <b>User Info Guide</b></blockquote>\n"
-                    f"<blockquote>Please share a user using the button below to view their information. 🚀</blockquote>"
+                    f"<blockquote>Tap the button below to select any user and view their details. It will hide automatically after one use. 🚀</blockquote>"
                 ),
                 parse_mode="HTML",
                 reply_markup=config.USER_INFO_KEYBOARD,
+                reply_to_message_id=msg_id,
+            )
+            return
+
+        if cmd == "/chat":
+            await send_message(
+                chat_id,
+                (
+                    f"<blockquote>💬 <b>Group &amp; Channel Selector</b></blockquote>\n"
+                    f"<blockquote>Select any group or channel using the buttons below to view its ID &amp; info. It will hide automatically after one use. 🚀</blockquote>"
+                ),
+                parse_mode="HTML",
+                reply_markup=config.CHAT_INFO_KEYBOARD,
                 reply_to_message_id=msg_id,
             )
             return
@@ -216,6 +265,11 @@ async def process_update(update: dict, host_url: str):
             full_name = f"{sender.get('first_name', '')} {sender.get('last_name', '')}".strip()
             uname = f"@{html.escape(sender['username'])}" if sender.get("username") else "N/A"
             lang = html.escape(sender.get("language_code") or "N/A")
+            buttons = []
+            c_btn = copy_button("📋 Copy My ID", str(sender.get("id", "")))
+            if c_btn:
+                buttons.append([c_btn])
+            buttons.append([config.CLOSE_BUTTON])
             await send_message(
                 chat_id,
                 (
@@ -227,7 +281,7 @@ async def process_update(update: dict, host_url: str):
                     f"⭐ Prem: {'✅' if sender.get('is_premium') else '❌'}</blockquote>"
                 ),
                 parse_mode="HTML",
-                reply_markup=config.HIDE_KEYBOARD,
+                reply_markup={"inline_keyboard": buttons},
                 reply_to_message_id=msg_id,
             )
             return
@@ -249,11 +303,16 @@ async def process_update(update: dict, host_url: str):
             )
             if fwd_block:
                 info_text = fwd_block + info_text
+            buttons = []
+            c_btn = copy_button("📋 Copy Sender ID", str(t_from.get("id", "")))
+            if c_btn:
+                buttons.append([c_btn])
+            buttons.append([config.CLOSE_BUTTON])
             await send_message(
                 chat_id,
                 info_text,
                 parse_mode="HTML",
-                reply_markup=config.HIDE_KEYBOARD,
+                reply_markup={"inline_keyboard": buttons},
                 reply_to_message_id=msg_id,
             )
             return
@@ -269,8 +328,9 @@ async def process_update(update: dict, host_url: str):
                 parse_mode="HTML",
                 reply_markup={
                     "inline_keyboard": [
-                        [{"text": "👨‍💻 Developer", "url": "https://t.me/srshihab69"}],
-                        [{"text": "📢 Backup Channel", "url": "https://t.me/sr_premiumApp"}],
+                        [{"text": "👨‍💻 Developer", "url": "https://t.me/srshihab69", "style": "primary"}],
+                        [{"text": "📢 Backup Channel", "url": "https://t.me/sr_premiumApp", "style": "success"}],
+                        [config.CLOSE_BUTTON],
                     ]
                 },
                 reply_to_message_id=msg_id,
@@ -294,7 +354,7 @@ async def process_update(update: dict, host_url: str):
                     f"<blockquote>⚠️ Please use a Direct or Share Link.</blockquote>"
                 ),
                 parse_mode="HTML",
-                reply_markup=config.HIDE_KEYBOARD,
+                reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
                 reply_to_message_id=msg_id,
             )
             return
@@ -302,9 +362,9 @@ async def process_update(update: dict, host_url: str):
         if cmd == "/tiktok":
             await send_message(
                 chat_id,
-                "<blockquote>🎵 Send me a TikTok video link 🔗</blockquote>",
+                "<blockquote>🎵 Send me a TikTok video or slideshow link 🔗</blockquote>",
                 parse_mode="HTML",
-                reply_markup=config.HIDE_KEYBOARD,
+                reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
                 reply_to_message_id=msg_id,
             )
             return
@@ -314,7 +374,7 @@ async def process_update(update: dict, host_url: str):
                 chat_id,
                 config.STRINGS["help"],
                 parse_mode="HTML",
-                reply_markup=config.HIDE_KEYBOARD,
+                reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
                 reply_to_message_id=msg_id,
             )
             return
@@ -327,7 +387,7 @@ async def process_update(update: dict, host_url: str):
                 chat_id,
                 f"<blockquote>🏓 <b>Pong!</b></blockquote>\n<blockquote>⚡ Real-time Telegram API Latency: <code>{latency} ms</code></blockquote>",
                 parse_mode="HTML",
-                reply_markup=config.HIDE_KEYBOARD,
+                reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
                 reply_to_message_id=msg_id,
             )
             return
@@ -349,7 +409,7 @@ async def process_update(update: dict, host_url: str):
                     len(config.active_users),
                 ),
                 parse_mode="HTML",
-                reply_markup=config.HIDE_KEYBOARD,
+                reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
                 reply_to_message_id=msg_id,
             )
             return
@@ -361,11 +421,16 @@ async def process_update(update: dict, host_url: str):
                 r_user = r_msg.get("from", {})
                 ruid = r_user.get("id", "N/A")
                 rname = html.escape(r_user.get("first_name", "User"))
+                buttons = []
+                c_btn = copy_button("📋 Copy ID", str(ruid))
+                if c_btn:
+                    buttons.append([c_btn])
+                buttons.append([config.CLOSE_BUTTON])
                 await send_message(
                     chat_id,
                     f"<blockquote>🆔 <b>Sender ID</b></blockquote>\n<blockquote>🆔 User ID: <code>{ruid}</code>\n👤 Name: <code>{rname}</code></blockquote>",
                     parse_mode="HTML",
-                    reply_markup=config.HIDE_KEYBOARD,
+                    reply_markup={"inline_keyboard": buttons},
                     reply_to_message_id=msg_id,
                 )
             elif len(args) > 1:
@@ -379,6 +444,13 @@ async def process_update(update: dict, host_url: str):
                     c_type = html.escape(chat.get("type", "unknown").title())
                     c_bio = chat.get("bio") or chat.get("description") or ""
                     bio_line = f"\n📝 Bio: <i>{html.escape(c_bio[:120])}</i>" if c_bio else ""
+                    buttons = []
+                    c_btn = copy_button("📋 Copy ID", str(chat["id"]))
+                    if c_btn:
+                        buttons.append([c_btn])
+                    if chat.get("username"):
+                        buttons.append([{"text": "🔗 Open Profile", "url": f"https://t.me/{chat['username']}", "style": "primary"}])
+                    buttons.append([config.CLOSE_BUTTON])
                     await send_message(
                         chat_id,
                         (
@@ -388,22 +460,28 @@ async def process_update(update: dict, host_url: str):
                             f"📌 Type: <code>{c_type}</code>{bio_line}</blockquote>"
                         ),
                         parse_mode="HTML",
-                        reply_markup=config.HIDE_KEYBOARD,
+                        reply_markup={"inline_keyboard": buttons},
                         reply_to_message_id=msg_id,
                     )
                 elif target.lower() in username_cache:
                     cached = username_cache[target.lower()]
+                    uid = cached.get("id") or cached.get("user_id")
                     c_name = html.escape(cached.get("first_name") or cached.get("title") or target)
+                    buttons = []
+                    c_btn = copy_button("📋 Copy ID", str(uid))
+                    if c_btn:
+                        buttons.append([c_btn])
+                    buttons.append([config.CLOSE_BUTTON])
                     await send_message(
                         chat_id,
                         (
                             f"<blockquote>🔍 <b>Lookup Result</b></blockquote>\n"
-                            f"<blockquote>🆔 ID: <code>{cached.get('id') or cached.get('user_id')}</code>\n"
+                            f"<blockquote>🆔 ID: <code>{uid}</code>\n"
                             f"👤 Name: <code>{c_name}</code>\n"
                             f"📌 Type: <code>Private</code></blockquote>"
                         ),
                         parse_mode="HTML",
-                        reply_markup=config.HIDE_KEYBOARD,
+                        reply_markup={"inline_keyboard": buttons},
                         reply_to_message_id=msg_id,
                     )
                 else:
@@ -415,7 +493,7 @@ async def process_update(update: dict, host_url: str):
                             f"💡 For private users, send <b>/user</b> and select them via the button.</blockquote>"
                         ),
                         parse_mode="HTML",
-                        reply_markup=config.HIDE_KEYBOARD,
+                        reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
                         reply_to_message_id=msg_id,
                     )
             else:
@@ -423,7 +501,7 @@ async def process_update(update: dict, host_url: str):
                     chat_id,
                     config.STRINGS["id_err"],
                     parse_mode="HTML",
-                    reply_markup=config.HIDE_KEYBOARD,
+                    reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
                     reply_to_message_id=msg_id,
                 )
             return
@@ -434,6 +512,8 @@ async def process_update(update: dict, host_url: str):
                 shared_obj = msg["users_shared"]["users"][0]
             elif msg.get("user_shared"):
                 shared_obj = {"user_id": msg["user_shared"].get("user_id")}
+
+            await clear_reply_keyboard(chat_id)
 
             if shared_obj and shared_obj.get("user_id"):
                 shared_user_id = shared_obj["user_id"]
@@ -447,22 +527,19 @@ async def process_update(update: dict, host_url: str):
                 username = chat_info.get("username") or shared_obj.get("username") or ""
                 bio = chat_info.get("bio") or ""
 
-                if username:
-                    cache_user(
-                        {
-                            "id": shared_user_id,
-                            "first_name": first_name,
-                            "last_name": last_name,
-                            "username": username,
-                        }
-                    )
+                cache_user(
+                    {
+                        "id": shared_user_id,
+                        "first_name": first_name,
+                        "last_name": last_name,
+                        "username": username or None,
+                    }
+                )
+
+                prem_val = await resolve_premium_status(shared_user_id, chat_id, chat_info)
+                prem_display = "✅" if prem_val is True else ("❌" if prem_val is False else "🔒 Bot API Limit")
 
                 uname_display = f"@{html.escape(username)}" if username else "None"
-                prem_display = (
-                    ("✅" if chat_info.get("is_premium") else "❌")
-                    if chat_info
-                    else "🔒 Restricted"
-                )
                 bio_line = f"\n📝 Bio: <i>{html.escape(bio[:120])}</i>" if bio else ""
                 profile_link = (
                     f"https://t.me/{html.escape(username, quote=True)}"
@@ -478,9 +555,15 @@ async def process_update(update: dict, host_url: str):
                     f"⭐ Prem: {prem_display}{bio_line}</blockquote>"
                 )
 
-                buttons = [[{"text": "💬 Open Profile", "url": f"https://t.me/{username}"}]] if username else None
-                photo_list = shared_obj.get("photo") or []
+                buttons = []
+                c_btn = copy_button("📋 Copy User ID", str(shared_user_id))
+                if c_btn:
+                    buttons.append([c_btn])
+                if username:
+                    buttons.append([{"text": "💬 Open Profile", "url": f"https://t.me/{username}", "style": "primary"}])
+                buttons.append([config.CLOSE_BUTTON])
 
+                photo_list = shared_obj.get("photo") or []
                 if photo_list:
                     photo_id = photo_list[-1].get("file_id")
                     if photo_id:
@@ -491,9 +574,8 @@ async def process_update(update: dict, host_url: str):
                             "caption": info,
                             "parse_mode": "HTML",
                             "reply_parameters": reply_params(msg_id),
+                            "reply_markup": {"inline_keyboard": buttons},
                         }
-                        if buttons:
-                            photo_payload["reply_markup"] = {"inline_keyboard": buttons}
                         p_res = await tg_api("sendPhoto", photo_payload)
                         if p_res and p_res.get("ok"):
                             return
@@ -502,7 +584,66 @@ async def process_update(update: dict, host_url: str):
                     chat_id,
                     info,
                     parse_mode="HTML",
-                    reply_markup={"inline_keyboard": buttons} if buttons else config.HIDE_KEYBOARD,
+                    reply_markup={"inline_keyboard": buttons},
+                    reply_to_message_id=msg_id,
+                )
+                return
+
+        if msg.get("chat_shared"):
+            await clear_reply_keyboard(chat_id)
+            cs = msg["chat_shared"]
+            shared_chat_id = cs.get("chat_id")
+            if shared_chat_id:
+                await send_chat_action(chat_id, "typing")
+                res = await tg_api("getChat", {"chat_id": shared_chat_id})
+                chat_info = res["result"] if (res and res.get("ok")) else {}
+                title = chat_info.get("title") or cs.get("title") or "Hidden Chat"
+                username = chat_info.get("username") or cs.get("username") or ""
+                ctype = chat_info.get("type") or ("Channel" if cs.get("request_id") == 202 else "Group")
+                desc = chat_info.get("description") or ""
+                desc_line = f"\n📝 Info: <i>{html.escape(desc[:120])}</i>" if desc else ""
+                uname_display = f"@{html.escape(username)}" if username else "Private (No Username)"
+
+                info = (
+                    f"<blockquote>💬 <b>Shared Chat Info</b></blockquote>\n"
+                    f"<blockquote>🆔 ID: <code>{shared_chat_id}</code>\n"
+                    f"📛 Title: <code>{html.escape(title)}</code>\n"
+                    f"📌 Type: <code>{html.escape(ctype.title())}</code>\n"
+                    f"🏷️ Handle: {uname_display}{desc_line}</blockquote>"
+                )
+
+                buttons = []
+                c_btn = copy_button("📋 Copy Chat ID", str(shared_chat_id))
+                if c_btn:
+                    buttons.append([c_btn])
+                if username:
+                    buttons.append([{"text": "🔗 Open Chat", "url": f"https://t.me/{username}", "style": "primary"}])
+                buttons.append([config.CLOSE_BUTTON])
+
+                photo_list = cs.get("photo") or []
+                if photo_list:
+                    photo_id = photo_list[-1].get("file_id")
+                    if photo_id:
+                        await send_chat_action(chat_id, "upload_photo")
+                        p_res = await tg_api(
+                            "sendPhoto",
+                            {
+                                "chat_id": chat_id,
+                                "photo": photo_id,
+                                "caption": info,
+                                "parse_mode": "HTML",
+                                "reply_parameters": reply_params(msg_id),
+                                "reply_markup": {"inline_keyboard": buttons},
+                            },
+                        )
+                        if p_res and p_res.get("ok"):
+                            return
+
+                await send_message(
+                    chat_id,
+                    info,
+                    parse_mode="HTML",
+                    reply_markup={"inline_keyboard": buttons},
                     reply_to_message_id=msg_id,
                 )
                 return
@@ -518,7 +659,7 @@ async def process_update(update: dict, host_url: str):
                 chat_id,
                 "<blockquote>❌ <b>Link Expired or Not Found</b></blockquote>\n<blockquote>This browser link has expired or is invalid.</blockquote>",
                 parse_mode="HTML",
-                reply_markup=config.HIDE_KEYBOARD,
+                reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
                 reply_to_message_id=msg_id,
             )
             return
@@ -643,8 +784,17 @@ async def process_update(update: dict, host_url: str):
                 f"🔑 Unique ID: <code>{html.escape(m_uid)}</code>{m_extra}\n"
                 f"🔗 Direct Link: <code>{html.escape(browser_direct_link)}</code></blockquote>\n"
             )
+            copy_row = []
+            c_fid = copy_button("📋 Copy File ID", m_id)
+            if c_fid:
+                copy_row.append(c_fid)
+            c_lnk = copy_button("📋 Copy Link", browser_direct_link)
+            if c_lnk:
+                copy_row.append(c_lnk)
+            if copy_row:
+                inline_buttons.append(copy_row)
             if share_deep_link:
-                inline_buttons.append([{"text": "📤 Share Link", "switch_inline_query": share_deep_link}])
+                inline_buttons.append([{"text": "📤 Share Link", "switch_inline_query": share_deep_link, "style": "primary"}])
 
         custom_emojis = [e for e in entities if e.get("type") == "custom_emoji"]
         if custom_emojis:
@@ -656,6 +806,10 @@ async def process_update(update: dict, host_url: str):
                 for idx, eid in enumerate(unique_emoji_ids, 1):
                     final_message += f"🆔 Emoji {idx} ID: <code>{html.escape(str(eid))}</code>\n"
                 final_message += "</blockquote>\n"
+                if len(unique_emoji_ids) == 1:
+                    c_emo = copy_button("📋 Copy Emoji ID", str(unique_emoji_ids[0]))
+                    if c_emo:
+                        inline_buttons.append([c_emo])
 
         lookups = [e for e in entities if e.get("type") in ("mention", "url")]
         if lookups:
@@ -701,10 +855,14 @@ async def process_update(update: dict, host_url: str):
                                     if is_bot
                                     else f"💬 Message {chat.get('first_name', 'User')}"
                                 )
-                                inline_buttons.append([{"text": btn_label, "url": f"https://t.me/{chat['username']}"}])
+                                inline_buttons.append(
+                                    [{"text": btn_label, "url": f"https://t.me/{chat['username']}", "style": "primary"}]
+                                )
                             else:
                                 btn_label = "📢 Join Channel" if chat.get("type") == "channel" else "👥 Join Group"
-                                inline_buttons.append([{"text": btn_label, "url": f"https://t.me/{chat['username']}"}])
+                                inline_buttons.append(
+                                    [{"text": btn_label, "url": f"https://t.me/{chat['username']}", "style": "primary"}]
+                                )
                     elif target in username_cache:
                         cached = username_cache[target]
                         c_name = html.escape(cached.get("first_name") or cached.get("title") or target)
@@ -722,7 +880,9 @@ async def process_update(update: dict, host_url: str):
                                 if is_bot
                                 else f"💬 Message {cached.get('first_name', 'User')}"
                             )
-                            inline_buttons.append([{"text": btn_label, "url": f"https://t.me/{cached['username']}"}])
+                            inline_buttons.append(
+                                [{"text": btn_label, "url": f"https://t.me/{cached['username']}", "style": "primary"}]
+                            )
                     else:
                         failed_targets.append(target)
 
@@ -733,15 +893,16 @@ async def process_update(update: dict, host_url: str):
                 final_message += (
                     f"<blockquote>⚠️ <b>Restricted / Not Found:</b> {failed_list}\n"
                     f"ℹ️ Telegram Bot API only allows auto-lookup for <b>public channels, groups</b>, or users who interacted with this bot.\n"
-                    f"💡 Use <b>/user</b> button to get any private user's ID.</blockquote>\n"
+                    f"💡 Use <b>/user</b> or <b>/chat</b> button for private users/chats.</blockquote>\n"
                 )
 
         if final_message:
+            inline_buttons.append([config.CLOSE_BUTTON])
             resp = await send_message(
                 chat_id,
                 final_message.strip(),
                 parse_mode="HTML",
-                reply_markup={"inline_keyboard": inline_buttons} if inline_buttons else config.HIDE_KEYBOARD,
+                reply_markup={"inline_keyboard": inline_buttons},
                 reply_to_message_id=msg_id,
             )
             if resp and not resp.get("ok"):
@@ -751,7 +912,7 @@ async def process_update(update: dict, host_url: str):
                 chat_id,
                 config.STRINGS["guide"],
                 parse_mode="HTML",
-                reply_markup=config.HIDE_KEYBOARD,
+                reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
                 reply_to_message_id=msg_id,
             )
     except Exception as exc:
