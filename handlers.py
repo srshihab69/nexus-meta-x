@@ -1,0 +1,638 @@
+import html
+import logging
+import math
+import re
+import secrets
+import time
+
+import config
+from downloader import handle_tiktok_download
+from telegram_api import (
+    answer_callback_query,
+    check_user_verification,
+    delete_message,
+    format_size,
+    format_uptime,
+    handle_media_payload,
+    send_chat_action,
+    send_message,
+    send_verification_message,
+    tg_api,
+)
+
+logger = logging.getLogger("nexusmeta")
+
+
+def extract_forward_block(msg: dict) -> str:
+    if not any(k in msg for k in ("forward_origin", "forward_from", "forward_from_chat", "forward_sender_name")):
+        return ""
+
+    f_id = "N/A"
+    f_name = "Protected Source"
+    f_type = "Forwarded"
+    f_extra = ""
+
+    origin = msg.get("forward_origin")
+    if origin:
+        otype = origin.get("type")
+        if otype == "user":
+            u = origin.get("sender_user", {})
+            f_id = u.get("id", "N/A")
+            f_name = u.get("first_name", "User")
+            f_type = "User"
+            if u.get("username"):
+                f_extra = f"\n🏷️ User: @{html.escape(u['username'])}"
+        elif otype == "hidden_user":
+            f_id = "Hidden (Privacy)"
+            f_name = origin.get("sender_user_name", "Hidden User")
+            f_type = "Hidden User"
+        elif otype == "chat":
+            c = origin.get("sender_chat", {})
+            f_id = c.get("id", "N/A")
+            f_name = c.get("title", "Group")
+            f_type = "Group/Chat"
+            if c.get("username"):
+                f_extra = f"\n🏷️ Link: @{html.escape(c['username'])}"
+        elif otype == "channel":
+            c = origin.get("chat", {})
+            f_id = c.get("id", "N/A")
+            f_name = c.get("title", "Channel")
+            f_type = "Channel"
+            if c.get("username"):
+                f_extra = f"\n🏷️ Channel: @{html.escape(c['username'])}"
+            if origin.get("message_id"):
+                f_extra += f"\n🧾 Post ID: <code>{origin['message_id']}</code>"
+    elif msg.get("forward_from"):
+        u = msg["forward_from"]
+        f_id = u.get("id", "N/A")
+        f_name = u.get("first_name", "User")
+        f_type = "User"
+        if u.get("username"):
+            f_extra = f"\n🏷️ User: @{html.escape(u['username'])}"
+    elif msg.get("forward_from_chat"):
+        c = msg["forward_from_chat"]
+        f_id = c.get("id", "N/A")
+        f_name = c.get("title", "Channel/Group")
+        f_type = c.get("type", "Chat").title()
+        if c.get("username"):
+            f_extra = f"\n🏷️ Handle: @{html.escape(c['username'])}"
+    elif msg.get("forward_sender_name"):
+        f_id = "Hidden"
+        f_name = msg["forward_sender_name"]
+        f_type = "Hidden User"
+
+    return (
+        f"<blockquote>📩 <b>Forwarded Message</b></blockquote>\n"
+        f"<blockquote>🆔 Source ID: <code>{html.escape(str(f_id))}</code>\n"
+        f"👤 Name: <code>{html.escape(str(f_name))}</code>\n"
+        f"📌 Origin Type: <code>{html.escape(f_type)}</code>{f_extra}</blockquote>\n"
+    )
+
+
+async def process_update(update: dict, host_url: str):
+    try:
+        if "callback_query" in update:
+            cq = update["callback_query"]
+            cq_msg = cq.get("message", {})
+            chat_id = cq_msg.get("chat", {}).get("id")
+            user = cq.get("from", {})
+            user_id = user.get("id")
+            data = cq.get("data")
+
+            if user_id:
+                config.active_users.add(user_id)
+
+            if data == "check_subscription" and chat_id and user_id:
+                is_member = await check_user_verification(user_id)
+                if is_member:
+                    await answer_callback_query(cq["id"], "✅ Verified successfully!", show_alert=False)
+                    orig_reply_id = cq_msg.get("reply_to_message", {}).get("message_id")
+                    await delete_message(chat_id, cq_msg.get("message_id"))
+                    await send_message(
+                        chat_id,
+                        config.STRINGS["welcome"](user.get("first_name", "User")),
+                        parse_mode="HTML",
+                        reply_markup=config.HIDE_KEYBOARD,
+                        reply_to_message_id=orig_reply_id,
+                    )
+                else:
+                    await answer_callback_query(cq["id"], "❌ You have not joined the channel yet!", show_alert=True)
+            return
+
+        msg = update.get("message")
+        if not msg:
+            return
+
+        chat_id = msg["chat"]["id"]
+        msg_id = msg["message_id"]
+        sender = msg.get("from", {})
+        user_id = sender.get("id")
+        if user_id:
+            config.active_users.add(user_id)
+        config.bot_stats["requests"] += 1
+
+        text = msg.get("text") or msg.get("caption") or ""
+        entities = (msg.get("entities") or []) + (msg.get("caption_entities") or [])
+        cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
+
+        if cmd == "/start":
+            parts = text.split()
+            if len(parts) > 1 and parts[1].startswith("srmeta_"):
+                payload = parts[1]
+                media_item = config.media_store.get(payload)
+                if media_item:
+                    await handle_media_payload(chat_id, media_item, reply_to_message_id=msg_id)
+                else:
+                    await send_message(
+                        chat_id,
+                        "<blockquote>❌ <b>Link Expired or Not Found</b></blockquote>\n<blockquote>This media link has expired or is invalid.</blockquote>",
+                        parse_mode="HTML",
+                        reply_markup=config.HIDE_KEYBOARD,
+                        reply_to_message_id=msg_id,
+                    )
+                return
+
+            is_member = await check_user_verification(user_id)
+            if is_member:
+                await send_message(
+                    chat_id,
+                    config.STRINGS["welcome"](sender.get("first_name", "User")),
+                    parse_mode="HTML",
+                    reply_markup=config.HIDE_KEYBOARD,
+                    reply_to_message_id=msg_id,
+                )
+            else:
+                await send_verification_message(chat_id, reply_to_message_id=msg_id)
+            return
+
+        is_verified = await check_user_verification(user_id)
+        if not is_verified:
+            await send_verification_message(chat_id, reply_to_message_id=msg_id)
+            return
+
+        if cmd == "/user":
+            await send_message(
+                chat_id,
+                (
+                    f"<blockquote>👤 <b>User Info Guide</b></blockquote>\n"
+                    f"<blockquote>Please share a user using the button below to view their information. 🚀</blockquote>"
+                ),
+                parse_mode="HTML",
+                reply_markup=config.USER_INFO_KEYBOARD,
+                reply_to_message_id=msg_id,
+            )
+            return
+
+        if cmd == "/my":
+            full_name = f"{sender.get('first_name', '')} {sender.get('last_name', '')}".strip()
+            uname = f"@{html.escape(sender['username'])}" if sender.get("username") else "N/A"
+            lang = html.escape(sender.get("language_code") or "N/A")
+            await send_message(
+                chat_id,
+                (
+                    f"<blockquote>🆔 <b>Your Information</b></blockquote>\n"
+                    f"<blockquote>🆔 ID: <code>{sender.get('id')}</code>\n"
+                    f"👤 Name: <code>{html.escape(full_name)}</code>\n"
+                    f"🏷️ User: {uname}\n"
+                    f"🌐 Lang: <code>{lang}</code>\n"
+                    f"⭐ Prem: {'✅' if sender.get('is_premium') else '❌'}</blockquote>"
+                ),
+                parse_mode="HTML",
+                reply_markup=config.HIDE_KEYBOARD,
+                reply_to_message_id=msg_id,
+            )
+            return
+
+        if cmd == "/info":
+            target_msg = msg.get("reply_to_message") or msg
+            t_from = target_msg.get("from", {})
+            t_name = f"{t_from.get('first_name', '')} {t_from.get('last_name', '')}".strip() or "Unknown"
+            t_user = f"@{html.escape(t_from['username'])}" if t_from.get("username") else "N/A"
+            fwd_block = extract_forward_block(target_msg)
+            info_text = (
+                f"<blockquote>🔎 <b>Message Inspector</b></blockquote>\n"
+                f"<blockquote>🆔 Msg ID: <code>{target_msg.get('message_id')}</code>\n"
+                f"👤 Sender ID: <code>{t_from.get('id', 'N/A')}</code>\n"
+                f"📛 Name: <code>{html.escape(t_name)}</code>\n"
+                f"🏷️ User: {t_user}\n"
+                f"🤖 Bot: {'✅' if t_from.get('is_bot') else '❌'}\n"
+                f"⭐ Prem: {'✅' if t_from.get('is_premium') else '❌'}</blockquote>"
+            )
+            if fwd_block:
+                info_text = fwd_block + info_text
+            await send_message(
+                chat_id,
+                info_text,
+                parse_mode="HTML",
+                reply_markup=config.HIDE_KEYBOARD,
+                reply_to_message_id=msg_id,
+            )
+            return
+
+        if cmd == "/sup":
+            await send_message(
+                chat_id,
+                (
+                    f"<blockquote>🛡️ <b>Need help or found a bug?</b></blockquote>\n"
+                    f"<blockquote> · If you encounter any issues, have questions, or want to suggest a new feature, feel free to reach out!\n"
+                    f" · Contact my developer: <b>@srshihab69</b></blockquote>"
+                ),
+                parse_mode="HTML",
+                reply_markup={
+                    "inline_keyboard": [
+                        [{"text": "👨‍💻 Developer", "url": "https://t.me/srshihab69"}],
+                        [{"text": "📢 Backup Channel", "url": "https://t.me/sr_premiumApp"}],
+                    ]
+                },
+                reply_to_message_id=msg_id,
+            )
+            return
+
+        if cmd == "/srmeta":
+            parts = text.split()
+            payload = parts[1] if len(parts) > 1 else ""
+            media_item = config.media_store.get(payload) if payload else None
+            if media_item:
+                await handle_media_payload(chat_id, media_item, reply_to_message_id=msg_id)
+                return
+            await send_message(
+                chat_id,
+                (
+                    f"<blockquote>🔗 <b>Supported Links</b></blockquote>\n"
+                    f"<blockquote>├─ 🤖 This bot supports only links generated by the bot itself:\n"
+                    f"├─ 🔗 Direct Media Links\n"
+                    f"└─ 🔗 Shared Media Links</blockquote>\n"
+                    f"<blockquote>⚠️ Please use a Direct or Share Link.</blockquote>"
+                ),
+                parse_mode="HTML",
+                reply_markup=config.HIDE_KEYBOARD,
+                reply_to_message_id=msg_id,
+            )
+            return
+
+        if cmd == "/tiktok":
+            await send_message(
+                chat_id,
+                "<blockquote>🎵 Send me a TikTok video link 🔗</blockquote>",
+                parse_mode="HTML",
+                reply_markup=config.HIDE_KEYBOARD,
+                reply_to_message_id=msg_id,
+            )
+            return
+
+        if cmd == "/help":
+            await send_message(
+                chat_id,
+                config.STRINGS["help"],
+                parse_mode="HTML",
+                reply_markup=config.HIDE_KEYBOARD,
+                reply_to_message_id=msg_id,
+            )
+            return
+
+        if cmd == "/ping":
+            t0 = time.perf_counter()
+            await tg_api("getMe")
+            latency = round((time.perf_counter() - t0) * 1000)
+            await send_message(
+                chat_id,
+                f"<blockquote>🏓 <b>Pong!</b></blockquote>\n<blockquote>⚡ Real-time Telegram API Latency: <code>{latency} ms</code></blockquote>",
+                parse_mode="HTML",
+                reply_markup=config.HIDE_KEYBOARD,
+                reply_to_message_id=msg_id,
+            )
+            return
+
+        if cmd == "/stat":
+            t0 = time.perf_counter()
+            await tg_api("getMe")
+            latency = round((time.perf_counter() - t0) * 1000)
+            effective_count = math.ceil(len(config.media_store) / 2)
+            uptime_str = format_uptime(time.time() - config.bot_stats["start_time"])
+            await send_message(
+                chat_id,
+                config.STRINGS["stat"](
+                    effective_count,
+                    latency,
+                    uptime_str,
+                    config.bot_stats["requests"],
+                    config.bot_stats["tiktok_downloads"],
+                    len(config.active_users),
+                ),
+                parse_mode="HTML",
+                reply_markup=config.HIDE_KEYBOARD,
+                reply_to_message_id=msg_id,
+            )
+            return
+
+        if cmd == "/id":
+            args = text.split()
+            if msg.get("reply_to_message"):
+                r_msg = msg["reply_to_message"]
+                r_user = r_msg.get("from", {})
+                ruid = r_user.get("id", "N/A")
+                rname = html.escape(r_user.get("first_name", "User"))
+                await send_message(
+                    chat_id,
+                    f"<blockquote>🆔 <b>Sender ID</b></blockquote>\n<blockquote>🆔 User ID: <code>{ruid}</code>\n👤 Name: <code>{rname}</code></blockquote>",
+                    parse_mode="HTML",
+                    reply_markup=config.HIDE_KEYBOARD,
+                    reply_to_message_id=msg_id,
+                )
+            elif len(args) > 1:
+                await send_chat_action(chat_id, "typing")
+                target = args[1] if args[1].startswith("@") else f"@{args[1]}"
+                res = await tg_api("getChat", {"chat_id": target})
+                if res and res.get("ok"):
+                    chat = res["result"]
+                    c_name = html.escape(chat.get("first_name") or chat.get("title") or "Unknown")
+                    c_type = html.escape(chat.get("type", "unknown").title())
+                    c_bio = chat.get("bio") or chat.get("description") or ""
+                    bio_line = f"\n📝 Bio: <i>{html.escape(c_bio[:120])}</i>" if c_bio else ""
+                    await send_message(
+                        chat_id,
+                        (
+                            f"<blockquote>🔍 <b>Lookup Result</b></blockquote>\n"
+                            f"<blockquote>🆔 ID: <code>{chat['id']}</code>\n"
+                            f"👤 Name: <code>{c_name}</code>\n"
+                            f"📌 Type: <code>{c_type}</code>{bio_line}</blockquote>"
+                        ),
+                        parse_mode="HTML",
+                        reply_markup=config.HIDE_KEYBOARD,
+                        reply_to_message_id=msg_id,
+                    )
+                else:
+                    await send_message(
+                        chat_id,
+                        "<blockquote>❌ <b>Error</b></blockquote>\n<blockquote>Username not found.</blockquote>",
+                        parse_mode="HTML",
+                        reply_markup=config.HIDE_KEYBOARD,
+                        reply_to_message_id=msg_id,
+                    )
+            else:
+                await send_message(
+                    chat_id,
+                    config.STRINGS["id_err"],
+                    parse_mode="HTML",
+                    reply_markup=config.HIDE_KEYBOARD,
+                    reply_to_message_id=msg_id,
+                )
+            return
+
+        if msg.get("users_shared") or msg.get("user_shared"):
+            shared_user_id = None
+            if msg.get("users_shared") and msg["users_shared"].get("users"):
+                shared_user_id = msg["users_shared"]["users"][0].get("user_id")
+            elif msg.get("user_shared"):
+                shared_user_id = msg["user_shared"].get("user_id")
+
+            if shared_user_id:
+                res = await tg_api("getChat", {"chat_id": shared_user_id})
+                if res and res.get("ok"):
+                    user = res["result"]
+                    full_name = f"{user.get('first_name', '')} {user.get('last_name', '')}".strip()
+                    uname = f"@{html.escape(user['username'])}" if user.get("username") else "None"
+                    info = (
+                        f"<blockquote>🔍 <b>Shared User Info</b></blockquote>\n"
+                        f"<blockquote>🆔 ID: <code>{user['id']}</code>\n"
+                        f"👤 Name: <code>{html.escape(full_name)}</code>\n"
+                        f"🏷️ User: {uname}\n"
+                        f"⭐ Prem: {'✅' if user.get('is_premium') else '❌'}</blockquote>"
+                    )
+                else:
+                    info = (
+                        f"<blockquote>🔍 <b>Shared User Info</b></blockquote>\n"
+                        f"<blockquote>🆔 ID: <code>{shared_user_id}</code>\n⚠️ Details restricted.</blockquote>"
+                    )
+                await send_message(
+                    chat_id,
+                    info,
+                    parse_mode="HTML",
+                    reply_markup=config.HIDE_KEYBOARD,
+                    reply_to_message_id=msg_id,
+                )
+                return
+
+        if f"{host_url}/sr/" in text or "/sr/sr-" in text:
+            match_sr = re.search(r"/sr/([^\s?#]+)", text)
+            filename = match_sr.group(1) if match_sr else ""
+            media_data = config.media_store.get(filename)
+            if media_data:
+                await handle_media_payload(chat_id, media_data, reply_to_message_id=msg_id)
+                return
+            await send_message(
+                chat_id,
+                "<blockquote>❌ <b>Link Expired or Not Found</b></blockquote>\n<blockquote>This browser link has expired or is invalid.</blockquote>",
+                parse_mode="HTML",
+                reply_markup=config.HIDE_KEYBOARD,
+                reply_to_message_id=msg_id,
+            )
+            return
+
+        if "tiktok.com" in text.lower() or "vm.tiktok.com" in text.lower():
+            await handle_tiktok_download(chat_id, msg, text)
+            return
+
+        match_param = re.search(r"[?&]start=(srmeta_[a-zA-Z0-9]+)", text)
+        if match_param:
+            payload = match_param.group(1)
+            media_item = config.media_store.get(payload)
+            if media_item:
+                await handle_media_payload(chat_id, media_item, reply_to_message_id=msg_id)
+                return
+
+        final_message = extract_forward_block(msg)
+        inline_buttons = []
+
+        media_keys = ("photo", "video", "animation", "sticker", "document", "audio", "voice")
+        if any(k in msg for k in media_keys):
+            await send_chat_action(chat_id, "typing")
+            file_obj = None
+            file_type_name = "file"
+            m_type = ""
+            m_extra = ""
+            size_str = "N/A"
+
+            if msg.get("photo"):
+                file_obj = msg["photo"][-1]
+                m_type = "📷 Photo Detected"
+                file_type_name = "photo"
+                size_str = format_size(file_obj.get("file_size"))
+                m_extra = f"\n📐 Res: <code>{file_obj.get('width')}x{file_obj.get('height')}</code>\n📊 Size: <code>{size_str}</code>"
+            elif msg.get("video"):
+                file_obj = msg["video"]
+                m_type = "🎬 Video Detected"
+                file_type_name = "video"
+                size_str = format_size(file_obj.get("file_size"))
+                m_extra = (
+                    f"\n📐 Res: <code>{file_obj.get('width')}x{file_obj.get('height')}</code>"
+                    f"\n⏳ Duration: <code>{file_obj.get('duration', 0)}s</code>"
+                    f"\n📊 Size: <code>{size_str}</code>"
+                )
+            elif msg.get("animation"):
+                file_obj = msg["animation"]
+                m_type = "🎞️ GIF Detected"
+                file_type_name = "gif"
+                size_str = format_size(file_obj.get("file_size"))
+                m_extra = f"\n📛 Name: <code>{html.escape(file_obj.get('file_name') or 'Animation')}</code>\n📊 Size: <code>{size_str}</code>"
+            elif msg.get("sticker"):
+                file_obj = msg["sticker"]
+                m_type = "🎭 Sticker Detected"
+                file_type_name = "sticker"
+                size_str = format_size(file_obj.get("file_size"))
+                m_extra = (
+                    f"\n📦 Set: <code>{html.escape(file_obj.get('set_name') or 'None')}</code>"
+                    f"\n😀 Emoji: <code>{html.escape(file_obj.get('emoji') or 'N/A')}</code>"
+                    f"\n📊 Size: <code>{size_str}</code>"
+                )
+            elif msg.get("document"):
+                file_obj = msg["document"]
+                m_type = "📄 File Detected"
+                file_type_name = "document"
+                size_str = format_size(file_obj.get("file_size"))
+                mime = html.escape(file_obj.get("mime_type") or "unknown")
+                m_extra = (
+                    f"\n📛 Name: <code>{html.escape(file_obj.get('file_name') or 'Document')}</code>"
+                    f"\n🧩 MIME: <code>{mime}</code>"
+                    f"\n📊 Size: <code>{size_str}</code>"
+                )
+            elif msg.get("audio"):
+                file_obj = msg["audio"]
+                m_type = "🎵 Audio Detected"
+                file_type_name = "audio"
+                size_str = format_size(file_obj.get("file_size"))
+                m_extra = f"\n⏳ Duration: <code>{file_obj.get('duration', 0)}s</code>\n📊 Size: <code>{size_str}</code>"
+            elif msg.get("voice"):
+                file_obj = msg["voice"]
+                m_type = "🎤 Voice Detected"
+                file_type_name = "voice"
+                size_str = format_size(file_obj.get("file_size"))
+                m_extra = f"\n⏳ Duration: <code>{file_obj.get('duration', 0)}s</code>\n📊 Size: <code>{size_str}</code>"
+
+            browser_direct_link = ""
+            share_deep_link = ""
+            m_id = ""
+            m_uid = ""
+
+            if file_obj and file_obj.get("file_id"):
+                m_id = file_obj["file_id"]
+                m_uid = file_obj.get("file_unique_id", "N/A")
+                rand_a = secrets.token_hex(4)
+                rand_b = secrets.token_hex(4)
+                browser_filename = f"sr-{file_type_name}-{rand_a}"
+                payload_id = f"srmeta_{rand_b}"
+
+                file_path = ""
+                file_res = await tg_api("getFile", {"file_id": m_id})
+                if file_res and file_res.get("ok"):
+                    file_path = file_res["result"].get("file_path") or ""
+
+                media_object = {
+                    "type": "media",
+                    "filePath": file_path,
+                    "fileId": m_id,
+                    "fileType": file_type_name,
+                    "size": size_str,
+                    "user": sender,
+                }
+                config.media_store[browser_filename] = media_object
+                config.media_store[payload_id] = media_object
+                config.bot_stats["media_generated"] += 1
+
+                browser_direct_link = f"{host_url}/sr/{browser_filename}"
+                current_bot = config.bot_state["username"] or "YourBotUsername"
+                share_deep_link = f"https://t.me/{current_bot}?start={payload_id}"
+
+            final_message += (
+                f"<blockquote>✨ <b>{m_type}</b></blockquote>\n"
+                f"<blockquote>🆔 File ID: <code>{html.escape(m_id)}</code>\n"
+                f"🔑 Unique ID: <code>{html.escape(m_uid)}</code>{m_extra}\n"
+                f"🔗 Direct Link: <code>{html.escape(browser_direct_link)}</code></blockquote>\n"
+            )
+            if share_deep_link:
+                inline_buttons.append([{"text": "📤 Share Link", "switch_inline_query": share_deep_link}])
+
+        custom_emojis = [e for e in entities if e.get("type") == "custom_emoji"]
+        if custom_emojis:
+            unique_emoji_ids = list(
+                dict.fromkeys(e.get("custom_emoji_id") for e in custom_emojis if e.get("custom_emoji_id"))
+            )
+            if unique_emoji_ids:
+                final_message += "<blockquote>💎 <b>Premium Emoji Detected</b></blockquote>\n<blockquote expandable>"
+                for idx, eid in enumerate(unique_emoji_ids, 1):
+                    final_message += f"🆔 Emoji {idx} ID: <code>{html.escape(str(eid))}</code>\n"
+                final_message += "</blockquote>\n"
+
+        lookups = [e for e in entities if e.get("type") in ("mention", "url")]
+        if lookups:
+            await send_chat_action(chat_id, "typing")
+            lookup_results = ""
+            processed_targets = set()
+
+            for ent in lookups:
+                if len(processed_targets) >= 5:
+                    break
+                offset = ent["offset"]
+                length = ent["length"]
+                target = ""
+                if ent["type"] == "mention":
+                    target = text[offset : offset + length].lower()
+                elif ent["type"] == "url":
+                    raw_url = text[offset : offset + length]
+                    if "t.me/" in raw_url:
+                        handle = raw_url.split("t.me/", 1)[1].split("/", 1)[0].split("?", 1)[0].lower()
+                        if handle and not handle.startswith("+"):
+                            target = f"@{handle}"
+
+                if target.startswith("@") and target not in processed_targets:
+                    processed_targets.add(target)
+                    res = await tg_api("getChat", {"chat_id": target})
+                    if res and res.get("ok"):
+                        chat = res["result"]
+                        c_name = html.escape(chat.get("first_name") or chat.get("title") or target)
+                        c_type = html.escape(chat.get("type", "unknown").title())
+                        lookup_results += (
+                            f"👤 <b>{c_name}</b>\n"
+                            f"🆔 ID: <code>{chat['id']}</code>\n"
+                            f"📌 Type: <code>{c_type}</code>\n"
+                            f"🏷️ User: {html.escape(target)}\n\n"
+                        )
+                        if chat.get("username"):
+                            if chat.get("type") == "private":
+                                is_bot = target.endswith("bot")
+                                btn_label = (
+                                    f"🤖 Start {chat.get('first_name', 'Bot')}"
+                                    if is_bot
+                                    else f"💬 Message {chat.get('first_name', 'User')}"
+                                )
+                                inline_buttons.append([{"text": btn_label, "url": f"https://t.me/{chat['username']}"}])
+                            else:
+                                btn_label = "📢 Join Channel" if chat.get("type") == "channel" else "👥 Join Group"
+                                inline_buttons.append([{"text": btn_label, "url": f"https://t.me/{chat['username']}"}])
+
+            if lookup_results:
+                final_message += f"<blockquote>🔍 <b>Auto Lookup</b></blockquote>\n<blockquote expandable>{lookup_results.strip()}</blockquote>"
+
+        if final_message:
+            parts = [p for p in final_message.split("\n\n") if p.strip()]
+            wrapped_message = "\n".join(
+                p if p.lstrip().startswith("<blockquote") else f"<blockquote>{p}</blockquote>"
+                for p in parts
+            )
+            await send_message(
+                chat_id,
+                wrapped_message,
+                parse_mode="HTML",
+                reply_markup={"inline_keyboard": inline_buttons} if inline_buttons else config.HIDE_KEYBOARD,
+                reply_to_message_id=msg_id,
+            )
+        elif text and not text.startswith("/") and not text.startswith("@"):
+            await send_message(
+                chat_id,
+                config.STRINGS["guide"],
+                parse_mode="HTML",
+                reply_markup=config.HIDE_KEYBOARD,
+                reply_to_message_id=msg_id,
+            )
+    except Exception as exc:
+        logger.error("process_update error: %s", config.redact_secret(str(exc)))
