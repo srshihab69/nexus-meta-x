@@ -163,6 +163,11 @@ async def on_startup(app: web.Application):
         config.bot_state["username"] = me["result"]["username"]
         logger.info("%s loaded: @%s", config.BOT_NAME, config.bot_state["username"])
 
+    cmd_res = await tg_api("setMyCommands", {"commands": config.BOT_COMMANDS})
+    if cmd_res and cmd_res.get("ok"):
+        await tg_api("setChatMenuButton", {"menu_button": {"type": "commands"}})
+        logger.info("Bot commands menu registered (%d commands)", len(config.BOT_COMMANDS))
+
     if config.USE_POLLING:
         await tg_api("deleteWebhook", {"drop_pending_updates": False})
         _polling_task = asyncio.create_task(polling_loop())
