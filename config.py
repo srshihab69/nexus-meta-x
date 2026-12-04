@@ -137,6 +137,9 @@ USER_INFO_KEYBOARD = {
                 "request_users": {
                     "request_id": 101,
                     "user_is_bot": False,
+                    "request_name": True,
+                    "request_username": True,
+                    "request_photo": True,
                 },
             }
         ]
