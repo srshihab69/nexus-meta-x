@@ -14,6 +14,7 @@ from telegram_api import (
     format_size,
     format_uptime,
     handle_media_payload,
+    reply_params,
     send_chat_action,
     send_message,
     send_verification_message,
@@ -21,6 +22,24 @@ from telegram_api import (
 )
 
 logger = logging.getLogger("nexusmeta")
+
+username_cache = {}
+
+
+def cache_user(user_obj: dict):
+    if not user_obj:
+        return
+    uname = user_obj.get("username")
+    if uname:
+        key = f"@{uname.lower()}"
+        if len(username_cache) >= 5000 and key not in username_cache:
+            username_cache.pop(next(iter(username_cache)))
+        username_cache[key] = user_obj
+
+
+def extract_utf16_entity(text: str, offset: int, length: int) -> str:
+    encoded = text.encode("utf-16-le")
+    return encoded[offset * 2 : (offset + length) * 2].decode("utf-16-le", errors="ignore")
 
 
 def extract_forward_block(msg: dict) -> str:
@@ -37,6 +56,7 @@ def extract_forward_block(msg: dict) -> str:
         otype = origin.get("type")
         if otype == "user":
             u = origin.get("sender_user", {})
+            cache_user(u)
             f_id = u.get("id", "N/A")
             f_name = u.get("first_name", "User")
             f_type = "User"
@@ -48,6 +68,7 @@ def extract_forward_block(msg: dict) -> str:
             f_type = "Hidden User"
         elif otype == "chat":
             c = origin.get("sender_chat", {})
+            cache_user(c)
             f_id = c.get("id", "N/A")
             f_name = c.get("title", "Group")
             f_type = "Group/Chat"
@@ -55,6 +76,7 @@ def extract_forward_block(msg: dict) -> str:
                 f_extra = f"\n🏷️ Link: @{html.escape(c['username'])}"
         elif otype == "channel":
             c = origin.get("chat", {})
+            cache_user(c)
             f_id = c.get("id", "N/A")
             f_name = c.get("title", "Channel")
             f_type = "Channel"
@@ -64,6 +86,7 @@ def extract_forward_block(msg: dict) -> str:
                 f_extra += f"\n🧾 Post ID: <code>{origin['message_id']}</code>"
     elif msg.get("forward_from"):
         u = msg["forward_from"]
+        cache_user(u)
         f_id = u.get("id", "N/A")
         f_name = u.get("first_name", "User")
         f_type = "User"
@@ -71,6 +94,7 @@ def extract_forward_block(msg: dict) -> str:
             f_extra = f"\n🏷️ User: @{html.escape(u['username'])}"
     elif msg.get("forward_from_chat"):
         c = msg["forward_from_chat"]
+        cache_user(c)
         f_id = c.get("id", "N/A")
         f_name = c.get("title", "Channel/Group")
         f_type = c.get("type", "Chat").title()
@@ -96,6 +120,7 @@ async def process_update(update: dict, host_url: str):
             cq_msg = cq.get("message", {})
             chat_id = cq_msg.get("chat", {}).get("id")
             user = cq.get("from", {})
+            cache_user(user)
             user_id = user.get("id")
             data = cq.get("data")
 
@@ -126,6 +151,10 @@ async def process_update(update: dict, host_url: str):
         chat_id = msg["chat"]["id"]
         msg_id = msg["message_id"]
         sender = msg.get("from", {})
+        cache_user(sender)
+        if msg.get("reply_to_message"):
+            cache_user(msg["reply_to_message"].get("from", {}))
+
         user_id = sender.get("id")
         if user_id:
             config.active_users.add(user_id)
@@ -345,6 +374,7 @@ async def process_update(update: dict, host_url: str):
                 res = await tg_api("getChat", {"chat_id": target})
                 if res and res.get("ok"):
                     chat = res["result"]
+                    cache_user(chat)
                     c_name = html.escape(chat.get("first_name") or chat.get("title") or "Unknown")
                     c_type = html.escape(chat.get("type", "unknown").title())
                     c_bio = chat.get("bio") or chat.get("description") or ""
@@ -361,10 +391,29 @@ async def process_update(update: dict, host_url: str):
                         reply_markup=config.HIDE_KEYBOARD,
                         reply_to_message_id=msg_id,
                     )
+                elif target.lower() in username_cache:
+                    cached = username_cache[target.lower()]
+                    c_name = html.escape(cached.get("first_name") or cached.get("title") or target)
+                    await send_message(
+                        chat_id,
+                        (
+                            f"<blockquote>🔍 <b>Lookup Result</b></blockquote>\n"
+                            f"<blockquote>🆔 ID: <code>{cached.get('id') or cached.get('user_id')}</code>\n"
+                            f"👤 Name: <code>{c_name}</code>\n"
+                            f"📌 Type: <code>Private</code></blockquote>"
+                        ),
+                        parse_mode="HTML",
+                        reply_markup=config.HIDE_KEYBOARD,
+                        reply_to_message_id=msg_id,
+                    )
                 else:
                     await send_message(
                         chat_id,
-                        "<blockquote>❌ <b>Error</b></blockquote>\n<blockquote>Username not found.</blockquote>",
+                        (
+                            f"<blockquote>❌ <b>Cannot Resolve {html.escape(target)}</b></blockquote>\n"
+                            f"<blockquote>Telegram Bot API only allows looking up <b>public channels/groups</b> or users who have started this bot.\n"
+                            f"💡 For private users, send <b>/user</b> and select them via the button.</blockquote>"
+                        ),
                         parse_mode="HTML",
                         reply_markup=config.HIDE_KEYBOARD,
                         reply_to_message_id=msg_id,
@@ -380,35 +429,80 @@ async def process_update(update: dict, host_url: str):
             return
 
         if msg.get("users_shared") or msg.get("user_shared"):
-            shared_user_id = None
+            shared_obj = None
             if msg.get("users_shared") and msg["users_shared"].get("users"):
-                shared_user_id = msg["users_shared"]["users"][0].get("user_id")
+                shared_obj = msg["users_shared"]["users"][0]
             elif msg.get("user_shared"):
-                shared_user_id = msg["user_shared"].get("user_id")
+                shared_obj = {"user_id": msg["user_shared"].get("user_id")}
 
-            if shared_user_id:
+            if shared_obj and shared_obj.get("user_id"):
+                shared_user_id = shared_obj["user_id"]
+                await send_chat_action(chat_id, "typing")
                 res = await tg_api("getChat", {"chat_id": shared_user_id})
-                if res and res.get("ok"):
-                    user = res["result"]
-                    full_name = f"{user.get('first_name', '')} {user.get('last_name', '')}".strip()
-                    uname = f"@{html.escape(user['username'])}" if user.get("username") else "None"
-                    info = (
-                        f"<blockquote>🔍 <b>Shared User Info</b></blockquote>\n"
-                        f"<blockquote>🆔 ID: <code>{user['id']}</code>\n"
-                        f"👤 Name: <code>{html.escape(full_name)}</code>\n"
-                        f"🏷️ User: {uname}\n"
-                        f"⭐ Prem: {'✅' if user.get('is_premium') else '❌'}</blockquote>"
+                chat_info = res["result"] if (res and res.get("ok")) else {}
+
+                first_name = chat_info.get("first_name") or shared_obj.get("first_name") or ""
+                last_name = chat_info.get("last_name") or shared_obj.get("last_name") or ""
+                full_name = f"{first_name} {last_name}".strip() or "Hidden Name"
+                username = chat_info.get("username") or shared_obj.get("username") or ""
+                bio = chat_info.get("bio") or ""
+
+                if username:
+                    cache_user(
+                        {
+                            "id": shared_user_id,
+                            "first_name": first_name,
+                            "last_name": last_name,
+                            "username": username,
+                        }
                     )
-                else:
-                    info = (
-                        f"<blockquote>🔍 <b>Shared User Info</b></blockquote>\n"
-                        f"<blockquote>🆔 ID: <code>{shared_user_id}</code>\n⚠️ Details restricted.</blockquote>"
-                    )
+
+                uname_display = f"@{html.escape(username)}" if username else "None"
+                prem_display = (
+                    ("✅" if chat_info.get("is_premium") else "❌")
+                    if chat_info
+                    else "🔒 Restricted"
+                )
+                bio_line = f"\n📝 Bio: <i>{html.escape(bio[:120])}</i>" if bio else ""
+                profile_link = (
+                    f"https://t.me/{html.escape(username, quote=True)}"
+                    if username
+                    else f"tg://user?id={shared_user_id}"
+                )
+
+                info = (
+                    f"<blockquote>🔍 <b>Shared User Info</b></blockquote>\n"
+                    f"<blockquote>🆔 ID: <code>{shared_user_id}</code>\n"
+                    f"👤 Name: <a href=\"{profile_link}\">{html.escape(full_name)}</a>\n"
+                    f"🏷️ User: {uname_display}\n"
+                    f"⭐ Prem: {prem_display}{bio_line}</blockquote>"
+                )
+
+                buttons = [[{"text": "💬 Open Profile", "url": f"https://t.me/{username}"}]] if username else None
+                photo_list = shared_obj.get("photo") or []
+
+                if photo_list:
+                    photo_id = photo_list[-1].get("file_id")
+                    if photo_id:
+                        await send_chat_action(chat_id, "upload_photo")
+                        photo_payload = {
+                            "chat_id": chat_id,
+                            "photo": photo_id,
+                            "caption": info,
+                            "parse_mode": "HTML",
+                            "reply_parameters": reply_params(msg_id),
+                        }
+                        if buttons:
+                            photo_payload["reply_markup"] = {"inline_keyboard": buttons}
+                        p_res = await tg_api("sendPhoto", photo_payload)
+                        if p_res and p_res.get("ok"):
+                            return
+
                 await send_message(
                     chat_id,
                     info,
                     parse_mode="HTML",
-                    reply_markup=config.HIDE_KEYBOARD,
+                    reply_markup={"inline_keyboard": buttons} if buttons else config.HIDE_KEYBOARD,
                     reply_to_message_id=msg_id,
                 )
                 return
@@ -567,6 +661,7 @@ async def process_update(update: dict, host_url: str):
         if lookups:
             await send_chat_action(chat_id, "typing")
             lookup_results = ""
+            failed_targets = []
             processed_targets = set()
 
             for ent in lookups:
@@ -576,9 +671,9 @@ async def process_update(update: dict, host_url: str):
                 length = ent["length"]
                 target = ""
                 if ent["type"] == "mention":
-                    target = text[offset : offset + length].lower()
+                    target = extract_utf16_entity(text, offset, length).lower()
                 elif ent["type"] == "url":
-                    raw_url = text[offset : offset + length]
+                    raw_url = extract_utf16_entity(text, offset, length)
                     if "t.me/" in raw_url:
                         handle = raw_url.split("t.me/", 1)[1].split("/", 1)[0].split("?", 1)[0].lower()
                         if handle and not handle.startswith("+"):
@@ -589,6 +684,7 @@ async def process_update(update: dict, host_url: str):
                     res = await tg_api("getChat", {"chat_id": target})
                     if res and res.get("ok"):
                         chat = res["result"]
+                        cache_user(chat)
                         c_name = html.escape(chat.get("first_name") or chat.get("title") or target)
                         c_type = html.escape(chat.get("type", "unknown").title())
                         lookup_results += (
@@ -609,24 +705,48 @@ async def process_update(update: dict, host_url: str):
                             else:
                                 btn_label = "📢 Join Channel" if chat.get("type") == "channel" else "👥 Join Group"
                                 inline_buttons.append([{"text": btn_label, "url": f"https://t.me/{chat['username']}"}])
+                    elif target in username_cache:
+                        cached = username_cache[target]
+                        c_name = html.escape(cached.get("first_name") or cached.get("title") or target)
+                        uid = cached.get("id") or cached.get("user_id")
+                        lookup_results += (
+                            f"👤 <b>{c_name}</b>\n"
+                            f"🆔 ID: <code>{uid}</code>\n"
+                            f"📌 Type: <code>Private</code>\n"
+                            f"🏷️ User: {html.escape(target)}\n\n"
+                        )
+                        if cached.get("username"):
+                            is_bot = target.endswith("bot")
+                            btn_label = (
+                                f"🤖 Start {cached.get('first_name', 'Bot')}"
+                                if is_bot
+                                else f"💬 Message {cached.get('first_name', 'User')}"
+                            )
+                            inline_buttons.append([{"text": btn_label, "url": f"https://t.me/{cached['username']}"}])
+                    else:
+                        failed_targets.append(target)
 
             if lookup_results:
-                final_message += f"<blockquote>🔍 <b>Auto Lookup</b></blockquote>\n<blockquote expandable>{lookup_results.strip()}</blockquote>"
+                final_message += f"<blockquote>🔍 <b>Auto Lookup</b></blockquote>\n<blockquote expandable>{lookup_results.strip()}</blockquote>\n"
+            if failed_targets:
+                failed_list = ", ".join(f"<code>{html.escape(t)}</code>" for t in failed_targets)
+                final_message += (
+                    f"<blockquote>⚠️ <b>Restricted / Not Found:</b> {failed_list}\n"
+                    f"ℹ️ Telegram Bot API only allows auto-lookup for <b>public channels, groups</b>, or users who interacted with this bot.\n"
+                    f"💡 Use <b>/user</b> button to get any private user's ID.</blockquote>\n"
+                )
 
         if final_message:
-            parts = [p for p in final_message.split("\n\n") if p.strip()]
-            wrapped_message = "\n".join(
-                p if p.lstrip().startswith("<blockquote") else f"<blockquote>{p}</blockquote>"
-                for p in parts
-            )
-            await send_message(
+            resp = await send_message(
                 chat_id,
-                wrapped_message,
+                final_message.strip(),
                 parse_mode="HTML",
                 reply_markup={"inline_keyboard": inline_buttons} if inline_buttons else config.HIDE_KEYBOARD,
                 reply_to_message_id=msg_id,
             )
-        elif text and not text.startswith("/") and not text.startswith("@"):
+            if resp and not resp.get("ok"):
+                logger.warning("sendMessage rejected: %s", config.redact_secret(str(resp)))
+        elif text and not text.startswith("/"):
             await send_message(
                 chat_id,
                 config.STRINGS["guide"],
