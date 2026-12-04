@@ -151,17 +151,6 @@ async def delete_message(chat_id, message_id: int):
     return await tg_api("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
 
 
-async def clear_reply_keyboard(chat_id: int):
-    res = await send_message(
-        chat_id,
-        "⏳",
-        parse_mode=None,
-        reply_markup=config.HIDE_KEYBOARD,
-    )
-    if res and res.get("ok"):
-        await delete_message(chat_id, res["result"]["message_id"])
-
-
 async def answer_callback_query(callback_query_id: str, text: str = "", show_alert: bool = False):
     return await tg_api(
         "answerCallbackQuery",
