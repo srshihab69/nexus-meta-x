@@ -73,6 +73,12 @@ def reply_params(msg_id):
     return {"message_id": msg_id, "allow_sending_without_reply": True}
 
 
+def copy_button(label: str, text_value: str) -> dict:
+    if not text_value or len(text_value) > 256:
+        return None
+    return {"text": label, "copy_text": {"text": text_value}, "style": "success"}
+
+
 async def tg_api(method: str, payload: dict = None, form_data: aiohttp.FormData = None):
     session = get_session()
     if not config.BOT_TOKEN or session is None:
@@ -145,6 +151,17 @@ async def delete_message(chat_id, message_id: int):
     return await tg_api("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
 
 
+async def clear_reply_keyboard(chat_id: int):
+    res = await send_message(
+        chat_id,
+        "⏳",
+        parse_mode=None,
+        reply_markup=config.HIDE_KEYBOARD,
+    )
+    if res and res.get("ok"):
+        await delete_message(chat_id, res["result"]["message_id"])
+
+
 async def answer_callback_query(callback_query_id: str, text: str = "", show_alert: bool = False):
     return await tg_api(
         "answerCallbackQuery",
@@ -174,8 +191,8 @@ async def send_verification_message(chat_id: int, reply_to_message_id: int = Non
         parse_mode="HTML",
         reply_markup={
             "inline_keyboard": [
-                [{"text": "📢 Join Channel", "url": "https://t.me/SRmodxPremium"}],
-                [{"text": "✅ Verify", "callback_data": "check_subscription"}],
+                [{"text": "📢 Join Channel", "url": "https://t.me/SRmodxPremium", "style": "primary"}],
+                [{"text": "✅ Verify", "callback_data": "check_subscription", "style": "success"}],
             ]
         },
         reply_to_message_id=reply_to_message_id,
@@ -205,6 +222,7 @@ async def handle_media_payload(chat_id: int, media_data: dict, reply_to_message_
         file_type = media_data.get("fileType")
         file_id = media_data.get("fileId")
         rp = reply_params(reply_to_message_id)
+        close_markup = {"inline_keyboard": [[config.CLOSE_BUTTON]]}
 
         action_map = {
             "photo": "upload_photo",
@@ -233,6 +251,7 @@ async def handle_media_payload(chat_id: int, media_data: dict, reply_to_message_
                 field_name: file_id,
                 "caption": header_text + caption_suffix,
                 "parse_mode": "HTML",
+                "reply_markup": close_markup,
             }
             if rp:
                 payload["reply_parameters"] = rp
@@ -240,7 +259,7 @@ async def handle_media_payload(chat_id: int, media_data: dict, reply_to_message_
             return True
 
         if file_type == "sticker":
-            payload = {"chat_id": chat_id, "sticker": file_id}
+            payload = {"chat_id": chat_id, "sticker": file_id, "reply_markup": close_markup}
             if rp:
                 payload["reply_parameters"] = rp
             await tg_api("sendSticker", payload)
@@ -253,6 +272,7 @@ async def handle_media_payload(chat_id: int, media_data: dict, reply_to_message_
             f"<blockquote>This media link has expired or is invalid. Please send the media to the bot again to get a fresh link.</blockquote>"
         ),
         parse_mode="HTML",
+        reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
         reply_to_message_id=reply_to_message_id,
     )
     return False
