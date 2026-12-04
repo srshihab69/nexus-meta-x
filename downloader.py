@@ -95,25 +95,25 @@ async def handle_tiktok_download(chat_id: int, msg: dict, text: str):
             api_data = await api_resp.json()
 
         data = api_data.get("data") if api_data and api_data.get("code") == 0 else None
+        images = (data.get("images") or []) if data else []
         video_download_url = (data.get("hdplay") or data.get("play") or "") if data else ""
 
-        if not video_download_url:
+        if not images and not video_download_url:
             if status_msg_id:
                 await delete_message(chat_id, status_msg_id)
             await send_message(
                 chat_id,
                 "<blockquote>⚠️ <b>This link is not supported.</b>\n\n🔗 <b>Please send a valid TikTok link and try again.</b> ✅</blockquote>",
                 parse_mode="HTML",
-                reply_markup=config.HIDE_KEYBOARD,
+                reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
                 reply_to_message_id=msg_id,
             )
             return
 
-        video_title = (data.get("title") or "TikTok Video").strip()
+        video_title = (data.get("title") or "TikTok Media").strip()
         author = data.get("author") or {}
         author_name = author.get("nickname") or author.get("unique_id") or "Unknown Creator"
         duration_text = format_duration(data.get("duration"))
-        quality_label = "HD Video" if data.get("hdplay") else "Standard Video"
         music_url = data.get("music") or ""
 
         sender = msg.get("from", {})
@@ -129,6 +129,60 @@ async def handle_tiktok_download(chat_id: int, msg: dict, text: str):
             if sender.get("username")
             else f"tg://user?id={sender.get('id')}"
         )
+
+        if images:
+            stop_action.set()
+            await action_task
+            stop_action = asyncio.Event()
+            action_task = asyncio.create_task(keep_chat_action(chat_id, "upload_photo", stop_action))
+
+            await update_status(video_title, f"Uploading {len(images)} slideshow photos...", 85)
+            await send_chat_action(chat_id, "upload_photo")
+
+            slide_caption = (
+                f"<blockquote>🖼️ <b>{html.escape(video_title)}</b></blockquote>\n"
+                f"<blockquote>👤 <b>Creator:</b> <code>{html.escape(author_name)}</code>\n"
+                f"🖼️ <b>Photos:</b> <code>{len(images)}</code>\n"
+                f"📥 <b>Downloaded by:</b> <a href=\"{html.escape(buyer_url, quote=True)}\">{html.escape(buyer_display)}</a></blockquote>"
+            )
+
+            for i in range(0, len(images), 10):
+                batch = images[i : i + 10]
+                media_group = []
+                for idx, img_url in enumerate(batch):
+                    item = {"type": "photo", "media": img_url}
+                    if i == 0 and idx == 0:
+                        item["caption"] = slide_caption
+                        item["parse_mode"] = "HTML"
+                    media_group.append(item)
+                await tg_api(
+                    "sendMediaGroup",
+                    {
+                        "chat_id": chat_id,
+                        "media": media_group,
+                        "reply_parameters": reply_params(msg_id),
+                    },
+                )
+
+            if status_msg_id:
+                await delete_message(chat_id, status_msg_id)
+
+            buttons = [[{"text": "🔗 Watch Original Link", "url": target_url, "style": "primary"}]]
+            if music_url:
+                buttons.append([{"text": "🎵 Download Audio", "url": music_url, "style": "success"}])
+            buttons.append([config.CLOSE_BUTTON])
+
+            await send_message(
+                chat_id,
+                f"<blockquote>✅ <b>Slideshow Delivered ({len(images)} photos)</b></blockquote>",
+                parse_mode="HTML",
+                reply_markup={"inline_keyboard": buttons},
+                reply_to_message_id=msg_id,
+            )
+            config.bot_stats["tiktok_downloads"] += 1
+            return
+
+        quality_label = "HD Video" if data.get("hdplay") else "Standard Video"
 
         def build_caption(size_label: str) -> str:
             return (
@@ -187,9 +241,10 @@ async def handle_tiktok_download(chat_id: int, msg: dict, text: str):
             if status_msg_id:
                 await delete_message(chat_id, status_msg_id)
             size_label = f"{known_mb:.1f} MB" if known_mb else f">{config.MAX_UPLOAD_MB} MB"
-            buttons = [[{"text": f"📥 Download HD Video ({size_label})", "url": video_download_url}]]
+            buttons = [[{"text": f"📥 Download HD Video ({size_label})", "url": video_download_url, "style": "success"}]]
             if music_url:
-                buttons.append([{"text": "🎵 Download Audio", "url": music_url}])
+                buttons.append([{"text": "🎵 Download Audio", "url": music_url, "style": "primary"}])
+            buttons.append([config.CLOSE_BUTTON])
             await send_message(
                 chat_id,
                 build_caption(size_label)
@@ -207,9 +262,10 @@ async def handle_tiktok_download(chat_id: int, msg: dict, text: str):
         await update_status(video_title, "Uploading video to Telegram...", 94)
         await send_chat_action(chat_id, "upload_video")
 
-        buttons = [[{"text": "🔗 Watch Original Link", "url": target_url}]]
+        buttons = [[{"text": "🔗 Watch Original Link", "url": target_url, "style": "primary"}]]
         if music_url:
-            buttons.append([{"text": "🎵 Download Audio", "url": music_url}])
+            buttons.append([{"text": "🎵 Download Audio", "url": music_url, "style": "success"}])
+        buttons.append([config.CLOSE_BUTTON])
 
         form = aiohttp.FormData()
         form.add_field("chat_id", str(chat_id))
@@ -234,7 +290,7 @@ async def handle_tiktok_download(chat_id: int, msg: dict, text: str):
             chat_id,
             "<blockquote>⚠️ <b>This link is not supported.</b>\n\n🔗 <b>Please send a valid link and try again.</b> ✅</blockquote>",
             parse_mode="HTML",
-            reply_markup=config.HIDE_KEYBOARD,
+            reply_markup={"inline_keyboard": [[config.CLOSE_BUTTON]]},
             reply_to_message_id=msg_id,
         )
     finally:
